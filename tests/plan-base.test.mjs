@@ -16,6 +16,12 @@ test("plan base supports an empty Git repository", async () => {
   assert.equal(first.head, "EMPTY_GIT_REPOSITORY");
   assert.match(first.planBase, /^[a-f0-9]{64}$/);
   assert.notEqual(first.planBase, second.planBase);
+  execFileSync("git", ["-C", workspace, "add", "untracked.txt"]);
+  const firstStaged = await computePlanBase(workspace);
+  await writeFile(path.join(workspace, "untracked.txt"), "staged-change\n");
+  execFileSync("git", ["-C", workspace, "add", "untracked.txt"]);
+  const secondStaged = await computePlanBase(workspace);
+  assert.notEqual(firstStaged.planBase, secondStaged.planBase);
 });
 
 test("plan base changes with reviewed file content", async () => {

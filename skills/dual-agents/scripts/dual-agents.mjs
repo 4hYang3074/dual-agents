@@ -7,6 +7,7 @@ import { invokeClaude, runPreflight } from "./lib/claude-runner.mjs";
 import { computePlanBase } from "./lib/plan-base.mjs";
 import { classifyRecovery } from "./lib/recovery-classifier.mjs";
 import { assertSafeInput } from "./lib/sanitizer.mjs";
+import { sha256 } from "./lib/state-dir.mjs";
 
 function output(value) {
   process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
@@ -46,7 +47,7 @@ async function main() {
         ? await readFile(requireString(args, "prompt-file"), "utf8")
         : await readStdin();
       assertSafeInput(prompt, optionalStrings(args, "context-path"));
-      output({ safe: true });
+      output({ safe: true, promptHash: sha256(prompt) });
       return;
     }
     case "invoke": {
@@ -74,6 +75,7 @@ async function main() {
         taskId: requireString(args, "task-id"),
         stage: requireString(args, "stage"),
         attempt: integerOption(args, "attempt", 1, { min: 1, max: 2 }),
+        promptHash: requireString(args, "prompt-hash"),
         currentPlanBase: requireString(args, "current-plan-base")
       }));
       return;

@@ -20,14 +20,22 @@ async function appendLedger(workspace, entry, env = process.env) {
   await appendFile(filePath, `${JSON.stringify(entry)}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
+function ledgerError(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
 async function withLedgerLock(workspace, env, action) {
   const filePath = ledgerPath(workspace, env);
   await ensureDirectory(path.dirname(filePath));
   const lockPath = `${filePath}.lock`;
+  const owner = randomUUID();
   let handle;
   for (let attempt = 0; attempt < 20; attempt += 1) {
     try {
       handle = await open(lockPath, "wx", 0o600);
+      await handle.writeFile(owner, "utf8");
       break;
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
@@ -43,27 +51,45 @@ async function withLedgerLock(workspace, env, action) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
   }
-  if (!handle) throw new Error("Approval ledger is busy");
+  if (!handle) throw ledgerError("LEDGER_BUSY", "Approval ledger is busy");
   try {
     return await action();
   } finally {
     await handle.close();
-    await unlink(lockPath).catch(() => {});
+    try {
+      if ((await readFile(lockPath, "utf8")) === owner) await unlink(lockPath);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
   }
 }
 
 export async function recordApproval({ workspace, planId, planVersion, planBase, taskId, env = process.env }) {
-  const entry = {
-    type: "approval",
-    approvalId: randomUUID(),
-    taskId,
-    planId,
-    planVersion,
-    planBase,
-    recordedAt: new Date().toISOString()
-  };
-  await withLedgerLock(workspace, env, () => appendLedger(workspace, entry, env));
-  return entry;
+  return await withLedgerLock(workspace, env, async () => {
+    const entries = await readLedger(workspace, env);
+    const consumed = new Set(entries.filter((entry) => entry.type === "consumption").map((entry) => entry.approvalId));
+    const existing = entries.filter((entry) =>
+      entry.type === "approval" &&
+      entry.taskId === taskId &&
+      entry.planId === planId &&
+      entry.planVersion === planVersion &&
+      entry.planBase === planBase &&
+      !consumed.has(entry.approvalId)
+    );
+    if (existing.length > 1) throw ledgerError("AMBIGUOUS_APPROVAL", "Multiple unconsumed approvals match; refuse ambiguous authorization");
+    if (existing.length === 1) return existing[0];
+    const entry = {
+      type: "approval",
+      approvalId: randomUUID(),
+      taskId,
+      planId,
+      planVersion,
+      planBase,
+      recordedAt: new Date().toISOString()
+    };
+    await appendLedger(workspace, entry, env);
+    return entry;
+  });
 }
 
 export async function consumeApproval({ workspace, planId, planVersion, planBase, taskId, env = process.env }) {
@@ -78,8 +104,8 @@ export async function consumeApproval({ workspace, planId, planVersion, planBase
       entry.planBase === planBase &&
       !consumed.has(entry.approvalId)
     );
-    if (approvals.length === 0) throw new Error("No unconsumed approval matches the current plan identity");
-    if (approvals.length > 1) throw new Error("Multiple unconsumed approvals match; refuse ambiguous authorization");
+    if (approvals.length === 0) throw ledgerError("NO_APPROVAL", "No unconsumed approval matches the current plan identity");
+    if (approvals.length > 1) throw ledgerError("AMBIGUOUS_APPROVAL", "Multiple unconsumed approvals match; refuse ambiguous authorization");
 
     const consumption = {
       type: "consumption",

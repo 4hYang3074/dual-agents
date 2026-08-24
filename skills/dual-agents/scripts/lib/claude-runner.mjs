@@ -4,6 +4,8 @@ import { appendEvent, createJob, updateJob, writePublicOutput } from "./job-stat
 import { assertSafeInput, scanPrompt } from "./sanitizer.mjs";
 import { sha256 } from "./state-dir.mjs";
 
+const ALLOWED_TOOLS = new Set(["Read", "Glob", "Grep"]);
+
 function configuredCommand(env = process.env) {
   const executable = env.DUAL_AGENTS_CLAUDE_BIN || "claude";
   let prefixArgs = [];
@@ -26,14 +28,43 @@ function extractAssistantText(event) {
     .trim();
 }
 
-function actualModelFrom(event) {
-  if (typeof event.model === "string") return event.model;
-  if (event.message && typeof event.message.model === "string") return event.message.model;
+function modelsFrom(event) {
+  const models = new Set();
+  if (typeof event.model === "string") models.add(event.model);
+  if (event.message && typeof event.message.model === "string") models.add(event.message.model);
   if (event.type === "result" && event.modelUsage && typeof event.modelUsage === "object") {
-    const models = Object.keys(event.modelUsage);
-    if (models.length === 1) return models[0];
+    for (const model of Object.keys(event.modelUsage)) models.add(model);
   }
-  return null;
+  return [...models];
+}
+
+function toolNames(event) {
+  if (!Array.isArray(event.tools)) return null;
+  return event.tools
+    .map((tool) => typeof tool === "string" ? tool : tool?.name)
+    .filter((tool) => typeof tool === "string");
+}
+
+function verifyInitRestrictions(event) {
+  const permissionMode = event.permissionMode || event.permission_mode;
+  const tools = toolNames(event);
+  return {
+    permissionMode: permissionMode || null,
+    tools,
+    verified: permissionMode === "plan" && Array.isArray(tools) && tools.every((tool) => ALLOWED_TOOLS.has(tool))
+  };
+}
+
+function modelMatches(requestedModel, initializedModel) {
+  if (!requestedModel || requestedModel === "default" || requestedModel === "inherit") return true;
+  if (!initializedModel) return false;
+  const requested = requestedModel.toLowerCase();
+  const actual = initializedModel.toLowerCase();
+  if (requested === "best") return true;
+  for (const family of ["sonnet", "opus", "haiku", "fable"]) {
+    if (requested === family || requested.startsWith(`${family}[`)) return actual.includes(family);
+  }
+  return requested === actual;
 }
 
 function classifyStderr(stderr) {
@@ -81,29 +112,33 @@ export async function invokeClaude({
     assertSafeInput(prompt, contextPaths);
   } catch (error) {
     await updateJob(job.directory, { status: "unsafe", failureCode: error.code || "UNSAFE_INPUT", completedAt: new Date().toISOString() });
-    return { ok: false, jobId: job.jobId, classification: "UNSAFE", failureCode: error.code || "UNSAFE_INPUT", findings: error.findings || [] };
+    return { ok: false, jobId: job.jobId, promptHash, classification: "UNSAFE", failureCode: error.code || "UNSAFE_INPUT", findings: error.findings || [] };
+  }
+
+  const preflight = await runPreflight({ workspace, env });
+  if (!preflight.ok) {
+    await updateJob(job.directory, { status: "unavailable", failureCode: preflight.failureCode, completedAt: new Date().toISOString() });
+    return { ok: false, jobId: job.jobId, promptHash, status: "unavailable", failureCode: preflight.failureCode, preflight };
   }
 
   const { executable, prefixArgs } = configuredCommand(env);
   const args = claudeArgs({ model }, prefixArgs);
-  let actualModel = null;
-  let publicOutput = "";
+  const assistantSegments = [];
+  const observedModels = new Set();
+  let resultText = "";
+  let initializedModel = null;
+  let initSeen = false;
+  let sessionVerified = false;
+  let initPermissionMode = null;
+  let initTools = null;
   let resultSeen = false;
   let resultIsError = false;
   let stderr = "";
   let settled = false;
   let outputLimitExceeded = false;
+  let outputBytes = 0;
+  let overflowPreview = "";
   const eventWrites = [];
-
-  const acceptOutput = (text) => {
-    const encoded = Buffer.from(text, "utf8");
-    if (encoded.length <= maxOutputBytes) {
-      publicOutput = text;
-      return;
-    }
-    publicOutput = encoded.subarray(0, maxOutputBytes).toString("utf8");
-    outputLimitExceeded = true;
-  };
 
   return await new Promise((resolve) => {
     const child = spawn(executable, args, {
@@ -113,31 +148,55 @@ export async function invokeClaude({
       stdio: ["pipe", "pipe", "pipe"]
     });
 
+    const buildOutput = (preferFinal) => {
+      if (preferFinal && resultText.trim()) return resultText.trim();
+      const segments = [...assistantSegments];
+      if (resultText.trim() && segments.at(-1) !== resultText.trim()) segments.push(resultText.trim());
+      return segments.join("\n\n").trim() || overflowPreview.trim();
+    };
+
     const complete = async ({ status, failureCode = null, exitCode = null }) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       await Promise.allSettled(eventWrites);
+
+      const modelMismatch = !modelMatches(model, initializedModel);
+      if (outputLimitExceeded) {
+        status = "failed";
+        failureCode = "OUTPUT_LIMIT";
+      } else if (!initSeen || !sessionVerified) {
+        status = "unsafe";
+        failureCode = "UNVERIFIED_SESSION_RESTRICTIONS";
+      } else if (modelMismatch) {
+        status = "failed";
+        failureCode = "MODEL_MISMATCH";
+      } else if (resultIsError) {
+        status = "failed";
+        failureCode = failureCode || "CLAUDE_RESULT_ERROR";
+      }
+
+      let publicOutput = buildOutput(status === "succeeded" && resultSeen && !resultIsError);
+      if (status === "succeeded" && (!resultSeen || publicOutput.length === 0)) {
+        status = "failed";
+        failureCode = failureCode || "EMPTY_RESULT";
+      }
+
       const unsafeOutput = scanPrompt(publicOutput);
       if (unsafeOutput.length > 0) {
         publicOutput = "";
         status = "unsafe";
         failureCode = "UNSAFE_OUTPUT";
-      } else if (outputLimitExceeded) {
-        status = "failed";
-        failureCode = "OUTPUT_LIMIT";
-      } else if (resultIsError) {
-        status = "failed";
-        failureCode = failureCode || "CLAUDE_RESULT_ERROR";
-      } else if (status === "succeeded" && (!resultSeen || publicOutput.trim().length === 0)) {
-        status = "failed";
-        failureCode = failureCode || "EMPTY_RESULT";
       }
-      if (publicOutput.trim()) await writePublicOutput(job.directory, publicOutput.trim());
-      const succeeded = status === "succeeded" && resultSeen && !resultIsError && publicOutput.trim().length > 0;
+      if (publicOutput) await writePublicOutput(job.directory, publicOutput);
+
+      const succeeded = status === "succeeded" && resultSeen && !resultIsError && publicOutput.length > 0 && sessionVerified && !modelMismatch;
       const manifest = await updateJob(job.directory, {
         status: succeeded ? "succeeded" : status,
-        actualModel,
+        actualModel: initializedModel,
+        observedModels: [...observedModels],
+        sessionVerified,
+        modelMismatch,
         resultSeen,
         failureCode: succeeded ? null : failureCode,
         exitCode,
@@ -146,9 +205,13 @@ export async function invokeClaude({
       resolve({
         ok: succeeded,
         jobId: job.jobId,
+        promptHash,
         requestedModel: model || "default",
-        actualModel,
-        output: publicOutput.trim(),
+        actualModel: initializedModel,
+        observedModels: [...observedModels],
+        sessionVerified,
+        modelMismatch,
+        output: publicOutput,
         status: manifest.status,
         failureCode: manifest.failureCode,
         stderrPresent: stderr.trim().length > 0,
@@ -156,55 +219,89 @@ export async function invokeClaude({
       });
     };
 
-    const timer = setTimeout(() => {
+    const stopChild = () => {
       child.kill("SIGTERM");
       setTimeout(() => child.kill("SIGKILL"), 2000).unref();
+    };
+
+    const stopForOutputLimit = () => {
+      if (settled) return;
+      outputLimitExceeded = true;
+      stopChild();
+      void complete({ status: "failed", failureCode: "OUTPUT_LIMIT" });
+    };
+
+    const acceptSegment = (text, isResult = false) => {
+      if (settled || !text.trim()) return;
+      const normalized = text.trim();
+      if (!isResult && assistantSegments.at(-1) === normalized) return;
+      const extraBytes = Buffer.byteLength(normalized, "utf8") + (outputBytes > 0 ? 2 : 0);
+      if (outputBytes + extraBytes > maxOutputBytes) {
+        const remaining = Math.max(0, maxOutputBytes - outputBytes);
+        overflowPreview = Buffer.from(normalized, "utf8").subarray(0, remaining).toString("utf8");
+        stopForOutputLimit();
+        return;
+      }
+      outputBytes += extraBytes;
+      if (isResult) resultText = normalized;
+      else assistantSegments.push(normalized);
+    };
+
+    const timer = setTimeout(() => {
+      stopChild();
       void complete({ status: "timed_out", failureCode: "TIMEOUT" });
     }, timeoutMs);
 
     const handleLine = (line) => {
-      if (!line.trim()) return;
+      if (settled || !line.trim()) return;
       try {
         const event = JSON.parse(line);
-        const modelFromEvent = actualModelFrom(event);
-        if (modelFromEvent && (!actualModel || event.type !== "result")) actualModel = modelFromEvent;
+        for (const observed of modelsFrom(event)) observedModels.add(observed);
+        if (event.type === "system" && event.subtype === "init" && !initSeen) {
+          initSeen = true;
+          initializedModel = typeof event.model === "string" ? event.model : null;
+          const restriction = verifyInitRestrictions(event);
+          sessionVerified = restriction.verified;
+          initPermissionMode = restriction.permissionMode;
+          initTools = restriction.tools;
+        }
         const assistantText = extractAssistantText(event);
-        if (assistantText && !publicOutput.includes(assistantText)) acceptOutput(assistantText);
+        if (assistantText) acceptSegment(assistantText);
         if (event.type === "result") {
           resultSeen = true;
           resultIsError = Boolean(event.is_error) || event.subtype === "error";
-          if (typeof event.result === "string" && event.result.trim()) acceptOutput(event.result.trim());
+          if (typeof event.result === "string") acceptSegment(event.result, true);
         }
         if (event.type === "system" || event.type === "result") {
           eventWrites.push(appendEvent(job.directory, {
             at: new Date().toISOString(),
             type: event.type,
             subtype: event.subtype || null,
-            model: modelFromEvent,
+            model: initializedModel,
+            permissionMode: event.type === "system" ? initPermissionMode : null,
+            tools: event.type === "system" ? initTools : null,
             isError: Boolean(event.is_error)
           }).catch(() => null));
         }
       } catch {
-        // Ignore non-JSON diagnostic lines; never persist them because they may contain provider details.
+        // Ignore non-JSON diagnostics; never persist them because they may contain provider details.
       }
     };
 
     let stdoutBuffer = "";
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
+      if (settled) return;
       stdoutBuffer += chunk;
       const lines = stdoutBuffer.split(/\r?\n/);
       stdoutBuffer = lines.pop() || "";
       for (const line of lines) handleLine(line);
-      if (Buffer.byteLength(stdoutBuffer, "utf8") > maxOutputBytes * 2) {
-        stdoutBuffer = stdoutBuffer.slice(0, maxOutputBytes);
-        outputLimitExceeded = true;
-      }
+      if (!settled && Buffer.byteLength(stdoutBuffer, "utf8") > maxOutputBytes * 2) stopForOutputLimit();
     });
 
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
-      if (stderr.length < 64 * 1024) stderr += chunk;
+      if (!settled && stderr.length < 64 * 1024) stderr += chunk;
     });
 
     child.on("error", (error) => {
@@ -212,7 +309,7 @@ export async function invokeClaude({
     });
 
     child.on("close", (code) => {
-      if (stdoutBuffer.trim()) handleLine(stdoutBuffer);
+      if (!settled && stdoutBuffer.trim()) handleLine(stdoutBuffer);
       const stderrCode = classifyStderr(stderr);
       void complete({
         status: code === 0 ? "succeeded" : "failed",
@@ -226,10 +323,21 @@ export async function invokeClaude({
   });
 }
 
+function helpHasFlag(help, flag) {
+  const escaped = flag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(^|\\s)${escaped}(?=\\s|[=<\\[,]|$)`, "m").test(help);
+}
+
 export async function runPreflight({ workspace, env = process.env, timeoutMs = 15000 }) {
   const { executable, prefixArgs } = configuredCommand(env);
   async function run(args) {
     return await new Promise((resolve) => {
+      let finished = false;
+      const finish = (value) => {
+        if (finished) return;
+        finished = true;
+        resolve(value);
+      };
       const child = spawn(executable, [...prefixArgs, ...args], {
         cwd: path.resolve(workspace),
         env,
@@ -239,26 +347,42 @@ export async function runPreflight({ workspace, env = process.env, timeoutMs = 1
       let stdout = "";
       child.stdout.setEncoding("utf8");
       child.stdout.on("data", (chunk) => { if (stdout.length < 128 * 1024) stdout += chunk; });
-      const timer = setTimeout(() => child.kill("SIGTERM"), timeoutMs);
+      const timer = setTimeout(() => {
+        child.kill("SIGTERM");
+        finish({ ok: false, code: "TIMEOUT", output: "" });
+      }, timeoutMs);
       child.on("error", (error) => {
         clearTimeout(timer);
-        resolve({ ok: false, code: error.code || "SPAWN_ERROR", output: "" });
+        finish({ ok: false, code: error.code || "SPAWN_ERROR", output: "" });
       });
       child.on("close", (code) => {
         clearTimeout(timer);
-        resolve({ ok: code === 0, code, output: stdout.trim() });
+        finish({ ok: code === 0, code, output: stdout.trim() });
       });
     });
   }
 
   const version = await run(["--version"]);
-  if (!version.ok) return { ok: false, claudeInstalled: false, authenticated: false, failureCode: version.code };
+  if (!version.ok) {
+    const shimUnsupported = process.platform === "win32" && (version.code === "EINVAL" || /\.(?:cmd|bat)$/i.test(executable));
+    return {
+      ok: false,
+      claudeInstalled: shimUnsupported || version.code === "TIMEOUT" ? true : false,
+      authenticated: false,
+      failureCode: shimUnsupported ? "WINDOWS_SHIM_UNSUPPORTED" : version.code
+    };
+  }
+
   const help = await run(["--help"]);
   const requiredFlags = ["--permission-mode", "--output-format", "--verbose", "--no-session-persistence", "--no-chrome", "--tools"];
-  const missingFlags = help.ok ? requiredFlags.filter((flag) => !help.output.includes(flag)) : requiredFlags;
+  const missingFlags = help.ok ? requiredFlags.filter((flag) => !helpHasFlag(help.output, flag)) : requiredFlags;
   if (missingFlags.length > 0) {
     return { ok: false, claudeInstalled: true, authenticated: false, version: version.output.split(/\r?\n/)[0], failureCode: "UNSUPPORTED_CLI", missingFlags };
   }
+  if (!/^\s*auth\b/m.test(help.output)) {
+    return { ok: false, claudeInstalled: true, authenticated: false, version: version.output.split(/\r?\n/)[0], failureCode: "AUTH_STATUS_UNSUPPORTED" };
+  }
+
   const auth = await run(["auth", "status"]);
   return {
     ok: auth.ok,

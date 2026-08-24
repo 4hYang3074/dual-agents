@@ -49,23 +49,30 @@ export async function computePlanBase(workspace, scopes = []) {
 
   if (isGit) {
     try {
-      head = git(root, ["rev-parse", "HEAD"]).trim();
-    } catch {
-      head = "EMPTY_GIT_REPOSITORY";
-    }
-    statusText = git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
-    stagedDiff = git(root, ["diff", "--no-ext-diff", "--binary", "--cached"]);
-    worktreeDiff = git(root, ["diff", "--no-ext-diff", "--binary"]);
-    const untracked = git(root, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0").filter(Boolean).sort();
-    for (const relative of untracked) {
-      const resolved = resolveInside(root, relative);
       try {
-        const info = await stat(resolved);
-        if (info.isFile()) untrackedRecords.push({ pathHash: sha256(relative), contentHash: await hashFile(resolved) });
-      } catch (error) {
-        if (error.code !== "ENOENT") throw error;
-        untrackedRecords.push({ pathHash: sha256(relative), contentHash: "MISSING" });
+        head = git(root, ["rev-parse", "HEAD"]).trim();
+      } catch {
+        head = "EMPTY_GIT_REPOSITORY";
       }
+      statusText = git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+      stagedDiff = git(root, ["diff", "--no-ext-diff", "--binary", "--cached"]);
+      worktreeDiff = git(root, ["diff", "--no-ext-diff", "--binary"]);
+      const untracked = git(root, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0").filter(Boolean).sort();
+      for (const relative of untracked) {
+        const resolved = resolveInside(root, relative);
+        try {
+          const info = await stat(resolved);
+          if (info.isFile()) untrackedRecords.push({ pathHash: sha256(relative), contentHash: await hashFile(resolved) });
+        } catch (error) {
+          if (error.code !== "ENOENT") throw error;
+          untrackedRecords.push({ pathHash: sha256(relative), contentHash: "MISSING" });
+        }
+      }
+    } catch (error) {
+      const wrapped = new Error("Unable to compute a repository-grounded plan base");
+      wrapped.code = "PLAN_BASE_UNAVAILABLE";
+      wrapped.cause = error;
+      throw wrapped;
     }
   } else {
     if (scopes.length === 0) {

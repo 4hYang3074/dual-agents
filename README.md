@@ -26,6 +26,8 @@ Installing this repository does not install Claude Code, create a Claude account
 - Claude Code CLI installed and authenticated
 - Git for repository-aware plan bases
 
+On Windows, use the native Claude Code executable. Recent Node.js releases do not safely launch every npm-generated `.cmd`/`.bat` shim without a shell, and this runtime intentionally does not enable shell execution for user-controlled model arguments. If preflight returns `WINDOWS_SHIM_UNSUPPORTED`, install the native Claude Code build or configure `DUAL_AGENTS_CLAUDE_BIN` plus `DUAL_AGENTS_CLAUDE_PREFIX_ARGS` to point directly to a trusted executable and entrypoint.
+
 Confirm the local tools:
 
 ```bash

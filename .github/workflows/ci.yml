@@ -9,6 +9,10 @@ permissions:
 
 jobs:
   validate:
+    env:
+      DUAL_AGENTS_CLAUDE_BIN: node
+      DUAL_AGENTS_CLAUDE_PREFIX_ARGS: '["tests/fixtures/fake-claude.mjs"]'
+      FAKE_CLAUDE_MODE: success
     strategy:
       fail-fast: false
       matrix:

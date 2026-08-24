@@ -40,7 +40,7 @@ export function safeJoin(root, ...parts) {
 }
 
 export async function ensureDirectory(directory) {
-  await mkdir(directory, { recursive: true });
+  await mkdir(directory, { recursive: true, mode: 0o700 });
   return directory;
 }
 

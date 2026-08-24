@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, stat } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-import { workspaceStateDir } from "../skills/dual-agents/scripts/lib/state-dir.mjs";
+import { ensureDirectory, workspaceStateDir } from "../skills/dual-agents/scripts/lib/state-dir.mjs";
 
 test("skill is explicit-only and keeps workflow rules out of project instruction files", async () => {
   const root = process.cwd();
@@ -26,4 +27,12 @@ test("runtime state cannot be configured inside the target repository", () => {
     () => workspaceStateDir(workspace, { ...process.env, DUAL_AGENTS_STATE_DIR: path.join(workspace, ".dual-agents") }),
     /must be outside/
   );
+});
+
+test("runtime state directory is private on POSIX", { skip: process.platform === "win32" }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "dual-agents-mode-"));
+  const directory = path.join(root, "private-state");
+  await ensureDirectory(directory);
+  const mode = (await stat(directory)).mode & 0o777;
+  assert.equal(mode, 0o700);
 });

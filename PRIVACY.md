@@ -21,6 +21,8 @@ Runtime metadata is stored outside the target repository:
 
 Manifests contain invocation identity, hashes, status, timestamps, and public assistant output needed for bounded recovery. Input prompt text and hidden reasoning are not persisted. The default retention window is 24 hours.
 
+On POSIX systems, the runtime creates state directories with mode `0700` and files with mode `0600`. On Windows, Node.js mode bits do not replace filesystem ACLs; confidentiality depends on the ACL inherited from the user's `%LOCALAPPDATA%` directory.
+
 ## No hidden fallback
 
 The workflow does not silently switch providers, models, or cloud services when Claude is unavailable. Partial Claude output remains advisory and cannot become an approval or review verdict.

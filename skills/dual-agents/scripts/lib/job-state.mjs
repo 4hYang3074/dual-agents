@@ -1,4 +1,4 @@
-import { appendFile, readdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { ensureDirectory, exists, readJson, removeInside, safeJoin, sha256, workspaceStateDir, writeJsonAtomic } from "./state-dir.mjs";
 
@@ -6,8 +6,9 @@ const DEFAULT_RETENTION_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_JOB_CAP = 200;
 
 export function deriveJobId({ workspace, taskId, stage, attempt, planBase, promptHash }) {
+  const resolvedWorkspace = path.resolve(workspace);
   return sha256(JSON.stringify({
-    workspace: path.resolve(workspace),
+    workspace: process.platform === "win32" ? resolvedWorkspace.toLowerCase() : resolvedWorkspace,
     taskId,
     stage,
     attempt,
@@ -61,21 +62,27 @@ export async function cleanupJobs(workspace, { env = process.env, now = Date.now
     if (!entry.isDirectory()) continue;
     const directory = safeJoin(root, entry.name);
     const manifestPath = path.join(directory, "manifest.json");
-    if (!(await exists(manifestPath))) continue;
+    const directoryInfo = await stat(directory);
+    if (!(await exists(manifestPath))) {
+      removable.push({ directory, updated: directoryInfo.mtimeMs });
+      continue;
+    }
     try {
       const manifest = await readJson(manifestPath);
       const updated = Date.parse(manifest.updatedAt);
       if (manifest.status === "running" && Number.isFinite(updated) && now - updated <= retentionMs) continue;
       removable.push({ directory, updated: Number.isFinite(updated) ? updated : 0 });
     } catch {
-      // Corrupt state is left for explicit inspection; the classifier reports it UNSAFE.
+      removable.push({ directory, updated: directoryInfo.mtimeMs });
     }
   }
 
   removable.sort((a, b) => a.updated - b.updated);
   const expired = removable.filter((entry) => now - entry.updated > retentionMs);
-  const overflowCount = Math.max(0, entries.filter((entry) => entry.isDirectory()).length - expired.length - jobCap);
-  const overflow = removable.filter((entry) => !expired.includes(entry)).slice(0, overflowCount);
+  const expiredDirectories = new Set(expired.map((entry) => entry.directory));
+  const totalDirectories = entries.filter((entry) => entry.isDirectory()).length;
+  const overflowCount = Math.max(0, totalDirectories - expired.length - jobCap);
+  const overflow = removable.filter((entry) => !expiredDirectories.has(entry.directory)).slice(0, overflowCount);
   const targets = [...new Set([...expired, ...overflow].map((entry) => entry.directory))];
   for (const target of targets) await removeInside(root, target);
   return { removed: targets.length };

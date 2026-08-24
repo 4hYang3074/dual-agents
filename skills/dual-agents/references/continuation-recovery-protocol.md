@@ -4,7 +4,7 @@ Use this only after a Claude invocation times out, is rate-limited, exhausts quo
 
 ## Identity
 
-Every invocation is identified by exact `task_id + stage + attempt + plan_base`. A deterministic `job_id` also binds the workspace and SHA-256 of the sanitized prompt. Never choose output because it is the newest file.
+Every invocation is identified by exact `task_id + stage + attempt + plan_base + prompt_hash`. A deterministic `job_id` binds that identity to the workspace. Never choose output because it is the newest file. Compute the hash from the same sanitized prompt still present in the current task; prompt text is never read back from recovery storage.
 
 Runtime manifests live outside the repository and contain hashes rather than prompt text. Public assistant output may be retained for bounded recovery; hidden reasoning and tool inputs must not be stored.
 

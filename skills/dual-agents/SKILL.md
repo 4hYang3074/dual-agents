@@ -64,7 +64,7 @@ node <skill-dir>/scripts/dual-agents.mjs invoke --workspace <repo> --task-id <id
 Classify an exact failed invocation:
 
 ```text
-node <skill-dir>/scripts/dual-agents.mjs classify --workspace <repo> --task-id <id> --stage planning --attempt 1 --current-plan-base <base>
+node <skill-dir>/scripts/dual-agents.mjs classify --workspace <repo> --task-id <id> --stage planning --attempt 1 --prompt-hash <sha256> --current-plan-base <base>
 ```
 
 Never persist the input prompt or include secrets, customer data, private logs, or confidential attachments.

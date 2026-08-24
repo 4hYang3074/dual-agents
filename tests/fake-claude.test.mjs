@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { invokeClaude, runPreflight } from "../skills/dual-agents/scripts/lib/claude-runner.mjs";
-import { cleanupJobs, jobsRoot } from "../skills/dual-agents/scripts/lib/job-state.mjs";
+import { cleanupJobs, createJob, jobsRoot, releaseJobLock } from "../skills/dual-agents/scripts/lib/job-state.mjs";
 import { classifyRecovery } from "../skills/dual-agents/scripts/lib/recovery-classifier.mjs";
 
 const fixture = fileURLToPath(new URL("./fixtures/fake-claude.mjs", import.meta.url));
@@ -120,6 +120,18 @@ test("cleanup bounds manifest-less and corrupt job directories", async () => {
   assert.equal((await readdir(directory)).length, 2);
 });
 
+test("concurrent cleanup tolerates directories removed after enumeration", async () => {
+  const { root, env } = await testEnvironment();
+  const directory = jobsRoot(root, env);
+  await mkdir(directory, { recursive: true });
+  for (let index = 0; index < 8; index += 1) await mkdir(path.join(directory, `race-${index}`));
+  await Promise.all([
+    cleanupJobs(root, { env, jobCap: 0 }),
+    cleanupJobs(root, { env, jobCap: 0 })
+  ]);
+  assert.deepEqual(await readdir(directory), []);
+});
+
 test("unrelated corrupt state does not wedge a healthy identity", async () => {
   const { root, env } = await testEnvironment();
   const identity = { workspace: root, taskId: "healthy", stage: "planning", attempt: 1, planBase: "base", env };
@@ -137,6 +149,55 @@ test("known model errors are classified without exposing stderr", async () => {
   assert.equal(result.failureCode, "MODEL_UNAVAILABLE");
   assert.equal(result.stderrPresent, true);
   assert.equal(Object.hasOwn(result, "stderr"), false);
+});
+
+test("pre-init transient failures preserve their actionable classification", async () => {
+  const { root, env } = await testEnvironment("preinit-rate-limit");
+  const identity = { workspace: root, taskId: "rate-limit", stage: "planning", attempt: 1, planBase: "base", env };
+  const result = await invokeClaude({ ...identity, prompt: "Review the synthetic fixture." });
+  assert.equal(result.ok, false);
+  assert.equal(result.status, "failed");
+  assert.equal(result.failureCode, "RATE_LIMIT");
+  assert.equal((await classification(identity, result)).classification, "ABSENT");
+});
+
+test("re-running an exact identity clears artifacts from the prior run", async () => {
+  const { root, env } = await testEnvironment();
+  const identity = { workspace: root, taskId: "rerun", stage: "planning", attempt: 1, planBase: "base", env };
+  const first = await invokeClaude({ ...identity, prompt: "Review the synthetic fixture." });
+  assert.equal((await classification(identity, first)).classification, "COMPLETE");
+
+  env.FAKE_CLAUDE_MODE = "preinit-rate-limit";
+  const second = await invokeClaude({ ...identity, prompt: "Review the synthetic fixture." });
+  assert.equal(second.failureCode, "RATE_LIMIT");
+  assert.equal((await classification(identity, second)).classification, "ABSENT");
+});
+
+test("identical job identities cannot run concurrently", async () => {
+  const { root, env } = await testEnvironment();
+  const identity = {
+    workspace: root,
+    taskId: "locked",
+    stage: "review",
+    attempt: 1,
+    planBase: "base",
+    promptHash: "prompt-hash",
+    requestedModel: "default",
+    env
+  };
+  const first = await createJob(identity);
+  await assert.rejects(() => createJob(identity), { code: "JOB_ALREADY_RUNNING" });
+  await releaseJobLock(first.directory, first.lockOwner);
+});
+
+test("invalid command configuration fails before creating job state", async () => {
+  const { root, env } = await testEnvironment();
+  env.DUAL_AGENTS_CLAUDE_PREFIX_ARGS = "not-json";
+  await assert.rejects(
+    () => invokeClaude({ workspace: root, taskId: "bad-config", stage: "planning", attempt: 1, planBase: "base", env, prompt: "Review the synthetic fixture." }),
+    { code: "INVALID_CLAUDE_COMMAND_CONFIG" }
+  );
+  await assert.rejects(() => readdir(jobsRoot(root, env)), { code: "ENOENT" });
 });
 
 test("successful exit without a final result is ABSENT, not COMPLETE", async () => {

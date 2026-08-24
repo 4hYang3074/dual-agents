@@ -1,9 +1,48 @@
-import { appendFile, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { appendFile, open, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { ensureDirectory, exists, readJson, removeInside, safeJoin, sha256, workspaceStateDir, writeJsonAtomic } from "./state-dir.mjs";
 
 const DEFAULT_RETENTION_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_JOB_CAP = 200;
+const JOB_LOCK_STALE_MS = 3 * 60 * 60 * 1000;
+
+function jobError(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+async function removeFileIfPresent(filePath) {
+  try {
+    await unlink(filePath);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+}
+
+async function acquireJobLock(directory) {
+  const lockPath = path.join(directory, ".invoke.lock");
+  const owner = randomUUID();
+  let handle;
+  try {
+    handle = await open(lockPath, "wx", 0o600);
+    try {
+      await handle.writeFile(owner, "utf8");
+    } finally {
+      await handle.close();
+      handle = null;
+    }
+    return owner;
+  } catch (error) {
+    if (handle) await handle.close().catch(() => null);
+    if (error.code === "EEXIST") {
+      throw jobError("JOB_ALREADY_RUNNING", "An invocation with the same exact identity is already running");
+    }
+    await removeFileIfPresent(lockPath).catch(() => null);
+    throw error;
+  }
+}
 
 export function deriveJobId({ workspace, taskId, stage, attempt, planBase, promptHash }) {
   const resolvedWorkspace = path.resolve(workspace);
@@ -30,6 +69,16 @@ export async function createJob({ workspace, taskId, stage, attempt, planBase, p
   const jobId = deriveJobId({ workspace, taskId, stage, attempt, planBase, promptHash });
   const directory = jobDirectory(workspace, jobId, env);
   await ensureDirectory(directory);
+  const lockOwner = await acquireJobLock(directory);
+  try {
+    await Promise.all([
+      removeFileIfPresent(path.join(directory, "public-output.txt")),
+      removeFileIfPresent(path.join(directory, "events.jsonl"))
+    ]);
+  } catch (error) {
+    await releaseJobLock(directory, lockOwner);
+    throw error;
+  }
   const now = new Date().toISOString();
   const manifest = {
     schemaVersion: 1,
@@ -49,8 +98,22 @@ export async function createJob({ workspace, taskId, stage, attempt, planBase, p
     completedAt: null,
     failureCode: null
   };
-  await writeJsonAtomic(path.join(directory, "manifest.json"), manifest);
-  return { jobId, directory, manifest };
+  try {
+    await writeJsonAtomic(path.join(directory, "manifest.json"), manifest);
+    return { jobId, directory, manifest, lockOwner };
+  } catch (error) {
+    await releaseJobLock(directory, lockOwner);
+    throw error;
+  }
+}
+
+export async function releaseJobLock(directory, owner) {
+  const lockPath = path.join(directory, ".invoke.lock");
+  try {
+    if ((await readFile(lockPath, "utf8")) === owner) await unlink(lockPath);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
 }
 
 export async function cleanupJobs(workspace, { env = process.env, now = Date.now(), retentionMs = DEFAULT_RETENTION_MS, jobCap = DEFAULT_JOB_CAP } = {}) {
@@ -62,7 +125,22 @@ export async function cleanupJobs(workspace, { env = process.env, now = Date.now
     if (!entry.isDirectory()) continue;
     const directory = safeJoin(root, entry.name);
     const manifestPath = path.join(directory, "manifest.json");
-    const directoryInfo = await stat(directory);
+    let directoryInfo;
+    try {
+      directoryInfo = await stat(directory);
+    } catch (error) {
+      if (error.code === "ENOENT") continue;
+      throw error;
+    }
+    const invocationLock = path.join(directory, ".invoke.lock");
+    if (await exists(invocationLock)) {
+      try {
+        const lockInfo = await stat(invocationLock);
+        if (now - lockInfo.mtimeMs <= JOB_LOCK_STALE_MS) continue;
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
     if (!(await exists(manifestPath))) {
       removable.push({ directory, updated: directoryInfo.mtimeMs });
       continue;

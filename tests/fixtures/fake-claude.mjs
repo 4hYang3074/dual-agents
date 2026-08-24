@@ -28,6 +28,13 @@ for await (const _chunk of process.stdin) {
 }
 
 const mode = process.env.FAKE_CLAUDE_MODE || "success";
+if (mode === "preinit-rate-limit") {
+  process.stderr.write("Rate limit reached. Too many requests.\n");
+  process.exit(1);
+}
+if (mode === "preinit-hang") {
+  setInterval(() => {}, 1000);
+}
 const initializedModel = mode === "mismatch" ? "claude-sonnet-fake" : model;
 const permissionMode = mode === "unrestricted" ? "auto" : "plan";
 const tools = mode === "unrestricted" ? ["Read", "Bash"] : ["Read", "Glob", "Grep"];

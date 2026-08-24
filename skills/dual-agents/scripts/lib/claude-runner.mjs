@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
-import { appendEvent, createJob, updateJob, writePublicOutput } from "./job-state.mjs";
+import { appendEvent, createJob, releaseJobLock, updateJob, writePublicOutput } from "./job-state.mjs";
 import { assertSafeInput, scanPrompt } from "./sanitizer.mjs";
 import { sha256 } from "./state-dir.mjs";
 
@@ -10,9 +10,18 @@ function configuredCommand(env = process.env) {
   const executable = env.DUAL_AGENTS_CLAUDE_BIN || "claude";
   let prefixArgs = [];
   if (env.DUAL_AGENTS_CLAUDE_PREFIX_ARGS) {
-    const parsed = JSON.parse(env.DUAL_AGENTS_CLAUDE_PREFIX_ARGS);
+    let parsed;
+    try {
+      parsed = JSON.parse(env.DUAL_AGENTS_CLAUDE_PREFIX_ARGS);
+    } catch {
+      const error = new Error("DUAL_AGENTS_CLAUDE_PREFIX_ARGS must be valid JSON containing an array of strings");
+      error.code = "INVALID_CLAUDE_COMMAND_CONFIG";
+      throw error;
+    }
     if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === "string")) {
-      throw new Error("DUAL_AGENTS_CLAUDE_PREFIX_ARGS must be a JSON array of strings");
+      const error = new Error("DUAL_AGENTS_CLAUDE_PREFIX_ARGS must be a JSON array of strings");
+      error.code = "INVALID_CLAUDE_COMMAND_CONFIG";
+      throw error;
     }
     prefixArgs = parsed;
   }
@@ -106,22 +115,25 @@ export async function invokeClaude({
   env = process.env
 }) {
   const promptHash = sha256(prompt);
+  const command = configuredCommand(env);
   const job = await createJob({ workspace, taskId, stage, attempt, planBase, promptHash, requestedModel: model, env });
 
   try {
     assertSafeInput(prompt, contextPaths);
   } catch (error) {
     await updateJob(job.directory, { status: "unsafe", failureCode: error.code || "UNSAFE_INPUT", completedAt: new Date().toISOString() });
+    await releaseJobLock(job.directory, job.lockOwner);
     return { ok: false, jobId: job.jobId, promptHash, classification: "UNSAFE", failureCode: error.code || "UNSAFE_INPUT", findings: error.findings || [] };
   }
 
   const preflight = await runPreflight({ workspace, env });
   if (!preflight.ok) {
     await updateJob(job.directory, { status: "unavailable", failureCode: preflight.failureCode, completedAt: new Date().toISOString() });
+    await releaseJobLock(job.directory, job.lockOwner);
     return { ok: false, jobId: job.jobId, promptHash, status: "unavailable", failureCode: preflight.failureCode, preflight };
   }
 
-  const { executable, prefixArgs } = configuredCommand(env);
+  const { executable, prefixArgs } = command;
   const args = claudeArgs({ model }, prefixArgs);
   const assistantSegments = [];
   const observedModels = new Set();
@@ -161,11 +173,14 @@ export async function invokeClaude({
       clearTimeout(timer);
       await Promise.allSettled(eventWrites);
 
-      const modelMismatch = !modelMatches(model, initializedModel);
+      const modelMismatch = initSeen && !modelMatches(model, initializedModel);
       if (outputLimitExceeded) {
         status = "failed";
         failureCode = "OUTPUT_LIMIT";
-      } else if (!initSeen || !sessionVerified) {
+      } else if (initSeen && !sessionVerified) {
+        status = "unsafe";
+        failureCode = "UNVERIFIED_SESSION_RESTRICTIONS";
+      } else if (status === "succeeded" && !initSeen) {
         status = "unsafe";
         failureCode = "UNVERIFIED_SESSION_RESTRICTIONS";
       } else if (modelMismatch) {
@@ -202,6 +217,7 @@ export async function invokeClaude({
         exitCode,
         completedAt: new Date().toISOString()
       });
+      await releaseJobLock(job.directory, job.lockOwner);
       resolve({
         ok: succeeded,
         jobId: job.jobId,

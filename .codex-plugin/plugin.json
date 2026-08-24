@@ -1,6 +1,6 @@
 {
   "name": "dual-agents",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Explicit Claude Code and Codex planning, implementation, and review workflow.",
   "author": {
     "name": "4hYang3074",

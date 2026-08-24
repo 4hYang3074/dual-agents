@@ -1,6 +1,6 @@
 ---
 name: dual-agents
-description: Explicitly coordinate Claude Code as a read-only independent analyst and reviewer while Codex remains the sole repository writer, executor, verifier, and delivery agent. Use only when the user invokes $dual-agents; do not activate this workflow implicitly for ordinary development tasks.
+description: Explicitly coordinate Claude Code as a read-only independent analyst and reviewer while Codex remains the sole repository writer, executor, verifier, and delivery agent. Each invocation is scoped to one task and ends after final delivery. Use only when the user invokes $dual-agents; do not activate this workflow implicitly for ordinary development tasks.
 ---
 
 # Dual Agents
@@ -10,6 +10,14 @@ Run a bounded two-agent engineering workflow. Do not copy these rules into a pro
 ## Activate and choose a model
 
 Use this workflow only after explicit `$dual-agents` invocation.
+
+## Task-scoped lifecycle and automatic deactivation
+
+Treat each explicit invocation as one bounded workflow instance for one task. Activation begins only when the user invokes `$dual-agents` and covers that task's Stage 1, approval wait, Stage 2 implementation, validation, Claude review, verified corrections, final checks, and final delivery.
+
+After Codex issues the final delivery for that task, immediately treat the workflow instance as inactive. Do not invoke Claude, apply this Skill's Agent roles or approval gates, or reuse the completed plan and approval for a later request. A follow-up that only asks about the delivered result may be answered normally without reactivating the workflow.
+
+A new task, unrelated follow-up, or additional scope after final delivery is an ordinary Codex request unless the user explicitly invokes `$dual-agents` again. Runtime records retained for bounded recovery or audit are evidence only and never keep the workflow active. Cancellation, revoked approval, or a terminal stop also deactivates the workflow instance; resuming dual-agent work requires a new explicit invocation.
 
 Before the first Claude call, ask the user to select:
 

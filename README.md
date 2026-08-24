@@ -16,8 +16,11 @@ $dual-agents <your task>
 4. Nothing is changed until the user separately approves that exact plan.
 5. Codex implements and validates the approved scope.
 6. Claude reviews the frozen implementation read-only; Codex verifies and dispositions every finding.
+7. After final delivery, the workflow automatically deactivates. A later task uses normal Codex unless the user invokes `$dual-agents` again.
 
 Installing this repository does not install Claude Code, create a Claude account, provide model access, or grant usage quota.
+
+Each invocation is bound to one task. Completing Stage 2, including Claude review, verified corrections, final checks, and delivery, closes that workflow instance. Saved approval and recovery records do not keep dual-agent mode active.
 
 ## Requirements
 

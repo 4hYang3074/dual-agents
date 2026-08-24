@@ -1,6 +1,6 @@
 {
   "name": "dual-agents-workflow",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Runtime and validation for the dual-agents Codex skill.",
   "type": "module",

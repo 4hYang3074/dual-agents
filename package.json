@@ -1,0 +1,18 @@
+{
+  "name": "dual-agents-workflow",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Runtime and validation for the dual-agents Codex skill.",
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "lint": "node scripts/check-syntax.mjs",
+    "test": "node --test",
+    "validate:skill": "node scripts/validate-skill.mjs",
+    "validate:plugin": "node scripts/validate-plugin.mjs",
+    "validate": "npm run lint && npm test && npm run validate:skill && npm run validate:plugin"
+  },
+  "license": "MIT"
+}

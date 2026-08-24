@@ -1,0 +1,8 @@
+interface:
+  display_name: "Dual Agents"
+  short_description: "Explicit Claude and Codex collaboration"
+  brand_color: "#3157D5"
+  default_prompt: "Use $dual-agents to plan this engineering task with Claude Code, then wait for my approval before implementation."
+
+policy:
+  allow_implicit_invocation: false

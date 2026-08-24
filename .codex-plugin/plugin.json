@@ -1,0 +1,26 @@
+{
+  "name": "dual-agents",
+  "version": "0.1.0",
+  "description": "Explicit Claude Code and Codex planning, implementation, and review workflow.",
+  "author": {
+    "name": "4hYang3074",
+    "url": "https://github.com/4hYang3074"
+  },
+  "homepage": "https://github.com/4hYang3074/dual-agents",
+  "repository": "https://github.com/4hYang3074/dual-agents",
+  "license": "MIT",
+  "keywords": ["claude-code", "codex", "dual-agent", "code-review", "planning"],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Dual Agents",
+    "shortDescription": "Explicit Claude Code and Codex collaboration.",
+    "longDescription": "Run an opt-in two-stage engineering workflow where Claude Code analyzes and reviews read-only while Codex plans, implements, verifies, and delivers.",
+    "developerName": "4hYang3074",
+    "category": "Developer Tools",
+    "capabilities": ["Interactive", "Read", "Write"],
+    "websiteURL": "https://github.com/4hYang3074/dual-agents",
+    "privacyPolicyURL": "https://github.com/4hYang3074/dual-agents/blob/main/PRIVACY.md",
+    "brandColor": "#3157D5",
+    "defaultPrompt": "Use $dual-agents to plan this task with Claude Code, then wait for my approval before implementation."
+  }
+}
